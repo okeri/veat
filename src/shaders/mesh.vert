@@ -1,0 +1,20 @@
+#version 450
+#include "common.glsl"
+#include "mesh_pc.glsl"
+
+layout(location = 0) in vec3 inPos;
+layout(location = 1) in vec3 inNormal;
+layout(location = 2) in vec2 inUV;
+
+layout(location = 0) out vec3 fragPos;
+layout(location = 1) out vec3 fragNormal;
+layout(location = 2) out vec2 fragUV;
+
+void main() {
+    mat4 model     = pc.instances.m[gl_InstanceIndex];
+    vec4 world_pos = model * vec4(inPos, 1.0);
+    gl_Position    = pc.view_proj * world_pos;
+    fragPos        = world_pos.xyz;
+    fragNormal     = normalize(mat3(model) * inNormal);
+    fragUV         = inUV;
+}

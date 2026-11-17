@@ -1,0 +1,172 @@
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use std::time::Instant;
+use winit::{
+    application::ApplicationHandler,
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{Key, KeyCode, NamedKey, PhysicalKey},
+    window::{Window, WindowId},
+};
+
+use crate::{App, Event, Scene};
+
+impl crate::Key {
+    fn from_physical(key: PhysicalKey) -> Option<Self> {
+        use KeyCode as K;
+        let PhysicalKey::Code(code) = key else { return None };
+        const LETTERS: [(KeyCode, char); 26] = [
+            (K::KeyA, 'a'), (K::KeyB, 'b'), (K::KeyC, 'c'), (K::KeyD, 'd'), (K::KeyE, 'e'), (K::KeyF, 'f'),
+            (K::KeyG, 'g'), (K::KeyH, 'h'), (K::KeyI, 'i'), (K::KeyJ, 'j'), (K::KeyK, 'k'), (K::KeyL, 'l'),
+            (K::KeyM, 'm'), (K::KeyN, 'n'), (K::KeyO, 'o'), (K::KeyP, 'p'), (K::KeyQ, 'q'), (K::KeyR, 'r'),
+            (K::KeyS, 's'), (K::KeyT, 't'), (K::KeyU, 'u'), (K::KeyV, 'v'), (K::KeyW, 'w'), (K::KeyX, 'x'),
+            (K::KeyY, 'y'), (K::KeyZ, 'z'),
+        ];
+        if let Some(&(_, c)) = LETTERS.iter().find(|(k, _)| *k == code) {
+            return Some(crate::Key::Letter(c));
+        }
+        Some(match code {
+            K::ArrowUp => crate::Key::Up,
+            K::ArrowDown => crate::Key::Down,
+            K::ArrowLeft => crate::Key::Left,
+            K::ArrowRight => crate::Key::Right,
+            K::Space => crate::Key::Space,
+            K::Enter | K::NumpadEnter => crate::Key::Enter,
+            K::ShiftLeft | K::ShiftRight => crate::Key::Shift,
+            _ => return None,
+        })
+    }
+}
+
+struct Runner<S: Scene> {
+    window:        Option<Window>,
+    app:           App,
+    scene:         S,
+    mouse_pressed: bool,
+    cursor_pos:    (f32, f32),
+    last_frame:    Instant,
+    configured:    bool,
+}
+
+impl<S: Scene + Send + 'static> ApplicationHandler for Runner<S> {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        let created = event_loop
+            .create_window(Window::default_attributes().with_title("veat"))
+            .map_err(crate::gpu::Error::from)
+            .and_then(|window| {
+                let size = window.inner_size();
+                let display = window.display_handle()?.as_raw();
+                let win = window.window_handle()?.as_raw();
+                self.app.init_surface(display, win, size.width, size.height)?;
+                Ok(window)
+            });
+        let window = match created {
+            Ok(window) => window,
+            Err(e) => {
+                log::error!("window or surface creation failed: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
+
+        if let Err(e) = self.app.init_scene(&mut self.scene) {
+            log::error!("scene init failed: {e}");
+        }
+        self.last_frame = Instant::now();
+        self.window = Some(window);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let drawable = self.window.is_some() && self.configured;
+        event_loop.set_control_flow(if drawable { ControlFlow::Poll } else { ControlFlow::Wait });
+        if !drawable {
+            return;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        if let Err(e) = self.app.render_frame(&mut self.scene, dt) {
+            log::error!("render failed: {e}");
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.app.cleanup_scene(&mut self.scene);
+                self.app.destroy_surface();
+                event_loop.exit();
+            }
+            WindowEvent::RedrawRequested => {
+                let size = self.window.as_ref().map(|w| w.inner_size()).unwrap_or_default();
+                self.configured = size.width > 0 && size.height > 0;
+            }
+            WindowEvent::Resized(size) => {
+                log::debug!("resized to {}x{}", size.width, size.height);
+                self.configured = size.width > 0 && size.height > 0;
+                match self.app.resize(size.width, size.height) {
+                    Ok(()) => self.app.notify_resize(&mut self.scene),
+                    Err(e) => log::error!("resize failed: {e}"),
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                self.scene.on_event(if focused { Event::Resume } else { Event::Pause });
+            }
+            WindowEvent::KeyboardInput {
+                event: winit::event::KeyEvent {
+                    logical_key: Key::Named(NamedKey::Escape),
+                    state: ElementState::Pressed,
+                    ..
+                },
+                ..
+            } => {
+                self.scene.on_event(Event::Back);
+            }
+            WindowEvent::KeyboardInput {
+                event: winit::event::KeyEvent { physical_key, state, repeat: false, .. },
+                ..
+            } => {
+                if let Some(key) = crate::Key::from_physical(physical_key) {
+                    self.scene.on_event(Event::Key(key, state == ElementState::Pressed));
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                self.mouse_pressed = state == ElementState::Pressed;
+                let (x, y) = self.cursor_pos;
+                let ev = if self.mouse_pressed { Event::TouchDown(x, y) } else { Event::TouchUp(x, y) };
+                self.app.input(&mut self.scene, ev);
+                let ev = if self.mouse_pressed { Event::PointerDown(0, x, y) } else { Event::PointerUp(0, x, y) };
+                self.app.input(&mut self.scene, ev);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let lines = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32 * 0.1,
+                };
+                self.scene.on_event(Event::Scroll(lines));
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = (position.x as f32, position.y as f32);
+                if self.mouse_pressed {
+                    self.app.input(&mut self.scene, Event::Move(self.cursor_pos.0, self.cursor_pos.1));
+                    self.app.input(&mut self.scene, Event::PointerMove(0, self.cursor_pos.0, self.cursor_pos.1));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn run<S: Scene + Send + 'static>(scene: S) {
+    let event_loop = EventLoop::new().expect("failed to create event loop");
+    event_loop
+        .run_app(&mut Runner {
+            window: None,
+            app: App::new(),
+            scene,
+            mouse_pressed: false,
+            cursor_pos: (0.0, 0.0),
+            last_frame: Instant::now(),
+            configured: false,
+        })
+        .expect("event loop error");
+}
