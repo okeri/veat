@@ -111,13 +111,33 @@ impl Tier {
         };
         let bindless = self == Tier::Vk13;
         let cis = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
-        let bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(cis)
-            .descriptor_count(MAX_TEXTURES)
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)];
-        let sizes = [vk::DescriptorPoolSize { ty: cis, descriptor_count: MAX_TEXTURES * frames }];
-        let binding_flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND];
+        let ubo = vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC;
+        let bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(cis)
+                .descriptor_count(MAX_TEXTURES)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(ubo)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(cis)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let sizes = [
+            vk::DescriptorPoolSize { ty: cis, descriptor_count: (MAX_TEXTURES + 1) * frames },
+            vk::DescriptorPoolSize { ty: ubo, descriptor_count: frames },
+        ];
+        let binding_flags = [
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND,
+            vk::DescriptorBindingFlags::empty(),
+            vk::DescriptorBindingFlags::empty(),
+        ];
         let mut flags_info = vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&binding_flags);
         let mut layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let mut pool_info = vk::DescriptorPoolCreateInfo::default().max_sets(frames).pool_sizes(&sizes);
@@ -151,6 +171,7 @@ pub struct Gpu {
     pub sampler_repeat:     vk::Sampler,
     pub sampler_clamp:      vk::Sampler,
     pub sampler_nearest:    vk::Sampler,
+    pub(crate) sampler_shadow: vk::Sampler,
     pub shadow_map:         u32,
     pub arena:              Arena,
     pub pipeline_layout:    vk::PipelineLayout,
@@ -214,12 +235,26 @@ impl Gpu {
         let sampler_repeat = sampler(vk::SamplerAddressMode::REPEAT, vk::Filter::LINEAR)?;
         let sampler_clamp = sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::Filter::LINEAR)?;
         let sampler_nearest = sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::Filter::NEAREST)?;
+        let sampler_shadow = unsafe {
+            device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .compare_enable(true)
+                    .compare_op(vk::CompareOp::LESS_OR_EQUAL),
+                None,
+            )?
+        };
 
         let push = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .size(PUSH_SIZE)];
         let (desc_layout, desc_pool, sets) = tier.descriptors(&device)?;
         let desc_set = sets[0];
+        let all_sets = sets.clone();
         let pipeline_layout = unsafe {
             device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
@@ -256,7 +291,7 @@ impl Gpu {
 
         let mut gpu = Self {
             entry, instance, physical_device, device, queue_family, queue, command_pool,
-            color_format, depth_format, limits, sampler_repeat, sampler_clamp, sampler_nearest, shadow_map: WHITE_TEXTURE,
+            color_format, depth_format, limits, sampler_repeat, sampler_clamp, sampler_nearest, sampler_shadow, shadow_map: WHITE_TEXTURE,
             arena: Arena::default(), pipeline_layout, desc_set, pipeline_cache, target, desc_layout, desc_pool,
             mesh_static, mesh_skinned, mesh_static_blend, mesh_skinned_blend, shadow_static, shadow_skinned, sprite_pipeline,
             textures: RefCell::new(Vec::new()),
@@ -269,13 +304,40 @@ impl Gpu {
         };
         let arena = Arena::new(&gpu)?;
         gpu.arena = arena;
+        let info = [vk::DescriptorBufferInfo { buffer: gpu.arena.buffer, offset: 0, range: crate::light::UBO_SIZE }];
+        let writes: Vec<_> = all_sets.iter().map(|&set| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                .buffer_info(&info)
+        }).collect();
+        unsafe { gpu.device.update_descriptor_sets(&writes, &[]) };
         let white = gpu.add_texture(&Image { pixels: vec![255; 4], width: 1, height: 1 })?;
         debug_assert_eq!(white, WHITE_TEXTURE);
         gpu.shadow_map = gpu.blank_texture(
             SHADOW_SIZE, SHADOW_SIZE, SHADOW_FORMAT,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED, gpu.sampler_nearest,
         )?;
+        let map = gpu.texture(gpu.shadow_map).ok_or("shadow map missing")?;
+        let info = [vk::DescriptorImageInfo { sampler: gpu.sampler_shadow, image_view: map.view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }];
+        let writes: Vec<_> = all_sets.iter().map(|&set| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&info)
+        }).collect();
+        unsafe { gpu.device.update_descriptor_sets(&writes, &[]) };
         Ok(gpu)
+    }
+
+    pub(crate) fn bind_descriptors(&self, cmd: vk::CommandBuffer, lights_offset: u32) {
+        unsafe {
+            self.device.cmd_bind_descriptor_sets(
+                cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_layout, 0, &[self.descriptor_set()], &[lights_offset],
+            );
+        }
     }
 
     pub(crate) fn descriptor_set(&self) -> vk::DescriptorSet {
@@ -614,6 +676,7 @@ impl Drop for Gpu {
             self.device.destroy_sampler(self.sampler_repeat, None);
             self.device.destroy_sampler(self.sampler_clamp, None);
             self.device.destroy_sampler(self.sampler_nearest, None);
+            self.device.destroy_sampler(self.sampler_shadow, None);
             self.device.destroy_command_pool(self.command_pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
@@ -816,6 +879,7 @@ impl Arena {
             ARENA_FRAME_SIZE * MAX_FRAMES as u64,
             vk::BufferUsageFlags::VERTEX_BUFFER
                 | vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::UNIFORM_BUFFER
                 | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
                 | vk::BufferUsageFlags::TRANSFER_SRC,
         )?;

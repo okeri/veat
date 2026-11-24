@@ -1,5 +1,5 @@
 use ash::{Device, vk};
-use glam::Mat4;
+use glam::{Mat4, Vec3};
 
 use crate::gpu::{Bundle, Gpu, Result, Uploader, WHITE_TEXTURE, bytes};
 use crate::light::Lights;
@@ -22,6 +22,7 @@ struct MeshPC {
     joints:    u64,
     material:  u64,
     lights:    u64,
+    masks:     u64,
 }
 
 pub struct GpuModel {
@@ -31,6 +32,7 @@ pub struct GpuModel {
     index:     vk::Buffer,
     materials: u64,
     textures:  Vec<u32>,
+    spheres:   Vec<[f32; 4]>,
 }
 
 impl GpuModel {
@@ -85,11 +87,29 @@ impl GpuModel {
         Ok([static_pipeline, skinned_pipeline, static_blend, skinned_blend, static_shadow, skinned_shadow])
     }
 
+    fn spheres(model: &Model) -> Vec<[f32; 4]> {
+        let margin = if model.skin.is_empty() { 1.0 } else { 1.5 };
+        model.meshes.iter().map(|mesh| {
+            let points = || mesh.primitives.iter().flat_map(|p| {
+                model.indices[p.first_index as usize..(p.first_index + p.index_count) as usize].iter()
+                    .filter_map(move |&i| model.vertices.get((i as i64 + p.base_vertex as i64) as usize))
+                    .map(|v| Vec3::from(v.pos))
+            });
+            let (lo, hi) = points().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), p| (lo.min(p), hi.max(p)));
+            if lo.x > hi.x {
+                return [0.0, 0.0, 0.0, f32::MAX];
+            }
+            let c = (lo + hi) * 0.5;
+            let r = points().map(|p| p.distance(c)).fold(0.0, f32::max) * margin;
+            [c.x, c.y, c.z, r]
+        }).collect()
+    }
+
     pub fn upload(gpu: &Gpu, model: &Model) -> Result<Self> {
         let mut res = Bundle::default();
         let mut textures = Vec::new();
         match Self::fill(gpu, model, &mut res, &mut textures) {
-            Ok((vertex, skin, index, materials)) => Ok(Self { res, vertex, skin, index, materials, textures }),
+            Ok((vertex, skin, index, materials)) => Ok(Self { res, vertex, skin, index, materials, textures, spheres: Self::spheres(model) }),
             Err(e) => {
                 for id in textures {
                     gpu.free_texture(id);
@@ -186,18 +206,32 @@ impl GpuModel {
             }
             dev.cmd_bind_index_buffer(cmd, self.index, 0, vk::IndexType::UINT32);
         }
-        let mut pc = MeshPC { view_proj, instances: 0, joints: 0, material: 0, lights: lights.map_or(0, |l| l.0) };
+        let mut pc = MeshPC { view_proj, instances: 0, joints: 0, material: 0, lights: lights.map_or(0, |l| l.0), masks: 0 };
+        if let Some(l) = lights {
+            gpu.bind_descriptors(cmd, l.1.offset);
+        }
         let shadow = lights.is_none();
         let mut skin_addrs: Vec<Option<u64>> = vec![None; model.skins.len()];
-        let mut prepared: Vec<(usize, bool, u64, u64)> = Vec::with_capacity(model.draw_nodes.len());
+        let mut prepared: Vec<(usize, bool, u64, u64, u64)> = Vec::with_capacity(model.draw_nodes.len());
 
         for &n in &model.draw_nodes {
             let node = &model.nodes[n];
             let skinned = node.skin.is_some() && self.skin.is_some();
             let local = if skinned { Mat4::IDENTITY } else { nodes[n] };
             let Some((off, p)) = gpu.arena.alloc::<Mat4>(instances.len()) else { return };
+            let Some((mask_off, masks)) = gpu.arena.alloc::<u32>(instances.len()) else { return };
+            let sphere = node.mesh.and_then(|m| self.spheres.get(m)).copied().unwrap_or([0.0, 0.0, 0.0, f32::MAX]);
             for (k, inst) in instances.iter().enumerate() {
-                unsafe { p.add(k).write(*inst * local) };
+                let m = *inst * local;
+                unsafe { p.add(k).write(m) };
+                let mask = match lights {
+                    Some(l) if sphere[3] < f32::MAX => {
+                        let scale = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
+                        l.1.mask(m.transform_point3(Vec3::new(sphere[0], sphere[1], sphere[2])), sphere[3] * scale)
+                    }
+                    _ => u32::MAX,
+                };
+                unsafe { masks.add(k).write(mask) };
             }
             let mut joints = 0;
             if let Some(si) = node.skin {
@@ -212,7 +246,7 @@ impl GpuModel {
                 }
                 joints = skin_addrs[si].unwrap();
             }
-            prepared.push((n, skinned, gpu.arena.address(off), joints));
+            prepared.push((n, skinned, gpu.arena.address(off), joints, gpu.arena.address(mask_off)));
         }
 
         let translucent = |mat: usize| model.materials.get(mat).is_some_and(|m| m.params.base_color_factor[3] < 1.0);
@@ -221,10 +255,11 @@ impl GpuModel {
             if shadow && blend {
                 continue;
             }
-            for &(n, skinned, inst, joints) in &prepared {
+            for &(n, skinned, inst, joints, masks) in &prepared {
                 let Some(mesh_idx) = model.nodes[n].mesh else { continue };
                 pc.instances = inst;
                 pc.joints = joints;
+                pc.masks = masks;
                 for prim in &model.meshes[mesh_idx].primitives {
                     let mat = prim.material.min(model.materials.len());
                     if translucent(mat) != blend {

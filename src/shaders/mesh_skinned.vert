@@ -11,6 +11,7 @@ layout(location = 4) in vec4  inWeights;
 layout(location = 0) out vec3 fragPos;
 layout(location = 1) out vec3 fragNormal;
 layout(location = 2) out vec2 fragUV;
+layout(location = 3) flat out uint fragLights;
 
 void main() {
     mat4 skin_mat =
@@ -24,5 +25,6 @@ void main() {
     gl_Position = pc.view_proj * world_pos;
     fragPos     = world_pos.xyz;
     fragNormal  = normalize(mat3(world_mat) * inNormal);
+    fragLights = pc.masks.m[gl_InstanceIndex];
     fragUV      = inUV;
 }

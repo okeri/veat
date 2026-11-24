@@ -5,13 +5,30 @@
 layout(location = 0) in vec3 fragPos;
 layout(location = 1) in vec3 fragNormal;
 layout(location = 2) in vec2 fragUV;
+layout(location = 3) flat in uint fragLights;
 
 layout(location = 0) out vec4 outColor;
 
-vec3 eval_spot(SpotLight l, vec3 pos, vec3 N) {
-    vec3  L    = l.position - pos;
-    float dist = length(L);
-    if (dist >= l.radius) return vec3(0.0);
+layout(set = 0, binding = 1, std140) uniform LightBlock {
+    vec3      ambient;
+    uint      count;
+    mat4      shadow_view_proj;
+    uint      shadow_light;
+    uint      shadow_map;
+    uint      _pad3;
+    uint      _pad4;
+    SpotLight l[16];
+} lights;
+
+layout(set = 0, binding = 2) uniform sampler2DShadow shadow_cmp;
+
+vec3 eval_spot(uint i, vec3 pos, vec3 N) {
+    vec3  L  = lights.l[i].position - pos;
+    float d2 = dot(L, L);
+    float r  = lights.l[i].radius;
+    if (d2 >= r * r) return vec3(0.0);
+    SpotLight l = lights.l[i];
+    float dist = sqrt(d2);
     L /= dist;
 
     float cos_a = dot(-L, normalize(l.direction));
@@ -26,8 +43,8 @@ vec3 eval_spot(SpotLight l, vec3 pos, vec3 N) {
 }
 
 float lit_fraction(vec3 pos, vec3 N) {
-    mat4 m     = pc.lights.shadow_view_proj;
-    vec2 texel = 1.0 / vec2(textureSize(textures[pc.lights.shadow_map], 0));
+    mat4 m     = lights.shadow_view_proj;
+    vec2 texel = 1.0 / vec2(textureSize(shadow_cmp, 0));
     float texel_world = 2.0 * texel.x / length(vec3(m[0][0], m[1][0], m[2][0]));
     vec4 p  = m * vec4(pos + N * (2.0 * texel_world), 1.0);
     vec3 s  = p.xyz / p.w;
@@ -37,8 +54,7 @@ float lit_fraction(vec3 pos, vec3 N) {
     float lit = 0.0;
     for (int y = -1; y <= 1; y += 2) {
         for (int x = -1; x <= 1; x += 2) {
-            vec4 d = textureGather(textures[pc.lights.shadow_map], uv + vec2(x, y) * texel);
-            lit += dot(step(vec4(depth), d), vec4(0.25));
+            lit += texture(shadow_cmp, vec3(uv + vec2(x, y) * texel, depth));
         }
     }
     return lit * 0.25;
@@ -48,10 +64,13 @@ void main() {
     vec4 base = texture(textures[pc.material.tex], fragUV) * pc.material.base_color;
     vec3 N    = normalize(fragNormal);
 
-    vec3 lighting = pc.lights.ambient;
-    for (uint i = 0u; i < pc.lights.count; i++) {
-        vec3 light = eval_spot(pc.lights.l[i], fragPos, N);
-        if (i == pc.lights.shadow_light && dot(light, light) > 0.0) {
+    vec3 lighting = lights.ambient;
+    uint left = fragLights & ((1u << lights.count) - 1u);
+    while (left != 0u) {
+        uint i = uint(findLSB(left));
+        left &= left - 1u;
+        vec3 light = eval_spot(i, fragPos, N);
+        if (i == lights.shadow_light && dot(light, light) > 0.0) {
             light *= lit_fraction(fragPos, N);
         }
         lighting += light;

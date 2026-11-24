@@ -306,10 +306,8 @@ impl Renderer {
             unsafe {
                 dev.cmd_set_viewport(cmd, 0, &[viewport.vk()]);
                 dev.cmd_set_scissor(cmd, 0, &[area]);
-                dev.cmd_bind_descriptor_sets(
-                    cmd, vk::PipelineBindPoint::GRAPHICS, gpu.pipeline_layout, 0, &[gpu.descriptor_set()], &[],
-                );
             }
+            gpu.bind_descriptors(cmd, 0);
             render(gpu, frame);
         };
         #[cfg(feature = "vulkan11")]

@@ -9,6 +9,7 @@ layout(location = 2) in vec2 inUV;
 layout(location = 0) out vec3 fragPos;
 layout(location = 1) out vec3 fragNormal;
 layout(location = 2) out vec2 fragUV;
+layout(location = 3) flat out uint fragLights;
 
 void main() {
     mat4 model     = pc.instances.m[gl_InstanceIndex];
@@ -16,5 +17,6 @@ void main() {
     gl_Position    = pc.view_proj * world_pos;
     fragPos        = world_pos.xyz;
     fragNormal     = normalize(mat3(model) * inNormal);
+    fragLights = pc.masks.m[gl_InstanceIndex];
     fragUV         = inUV;
 }

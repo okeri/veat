@@ -3,6 +3,7 @@ use glam::{Mat4, Vec3};
 use crate::gpu::{Gpu, bytes};
 
 pub const MAX_LIGHTS: usize = 16;
+pub(crate) const UBO_SIZE: u64 = 96 + (MAX_LIGHTS * std::mem::size_of::<SpotLight>()) as u64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -18,7 +19,27 @@ pub struct SpotLight {
 }
 
 #[derive(Clone, Copy)]
-pub struct Lights(pub(crate) u64);
+pub struct Lights(pub(crate) u64, pub(crate) LightCull);
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct LightCull {
+    pub(crate) offset:  u32,
+    pub(crate) count:   u32,
+    pub(crate) reach:   [[f32; 4]; MAX_LIGHTS],
+}
+
+impl LightCull {
+    pub(crate) fn mask(&self, center: Vec3, radius: f32) -> u32 {
+        let mut mask = 0;
+        for (i, r) in self.reach[..self.count as usize].iter().enumerate() {
+            let reach = r[3] + radius;
+            if (Vec3::new(r[0], r[1], r[2]) - center).length_squared() < reach * reach {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
+}
 
 impl Lights {
     pub fn upload(gpu: &Gpu, ambient: Vec3, lights: &[SpotLight]) -> Self {
@@ -31,12 +52,23 @@ impl Lights {
 
     fn build(gpu: &Gpu, ambient: Vec3, lights: &[SpotLight], shadow_view_proj: Mat4, caster: u32) -> Self {
         let lights = &lights[..lights.len().min(MAX_LIGHTS)];
-        let mut data = Vec::with_capacity(96 + std::mem::size_of_val(lights));
+        let mut data = Vec::with_capacity(UBO_SIZE as usize);
         data.extend_from_slice(bytes(&[ambient.to_array()]));
         data.extend_from_slice(bytes(&[lights.len() as u32]));
         data.extend_from_slice(bytes(&[shadow_view_proj]));
         data.extend_from_slice(bytes(&[caster, gpu.shadow_map, 0, 0]));
         data.extend_from_slice(bytes(lights));
-        Self(gpu.arena.push(&data).map_or(0, |o| gpu.arena.address(o)))
+        data.resize(UBO_SIZE as usize, 0);
+        let mut cull = LightCull { count: lights.len() as u32, ..Default::default() };
+        for (r, l) in cull.reach.iter_mut().zip(lights) {
+            *r = [l.position[0], l.position[1], l.position[2], l.radius];
+        }
+        match gpu.arena.push(&data) {
+            Some(o) => {
+                cull.offset = o as u32;
+                Self(gpu.arena.address(o), cull)
+            }
+            None => Self(0, cull),
+        }
     }
 }
