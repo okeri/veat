@@ -1,4 +1,4 @@
-use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent};
+use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
 use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
 use raw_window_handle::{AndroidDisplayHandle, HasWindowHandle, RawDisplayHandle};
 use std::sync::Mutex;
@@ -72,6 +72,7 @@ impl Android {
 
     fn run_loop(mut scene: Box<dyn Scene + Send>) {
         let app = Self::app().expect("run must be called from android_main");
+        app.set_window_flags(WindowManagerFlags::FULLSCREEN, WindowManagerFlags::empty());
         let mut renderer = App::new();
         let mut quit       = false;
         let mut paused     = false;
