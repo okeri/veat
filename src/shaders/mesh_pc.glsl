@@ -7,6 +7,5 @@ layout(push_constant) uniform PC {
     Mat4s    instances;
     Mat4s    joints;
     Material material;
-    Lights   lights;
     Masks    masks;
 } pc;

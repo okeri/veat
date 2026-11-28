@@ -7,7 +7,6 @@ use crate::gpu::{Gpu, MAX_TEXTURES, Result};
 pub(crate) struct Vk11 {
     pub render_pass: vk::RenderPass,
     pub shadow_pass: vk::RenderPass,
-    sets:            Vec<vk::DescriptorSet>,
     pending:         RefCell<Vec<Vec<(u32, vk::DescriptorImageInfo)>>>,
     bound:           Cell<bool>,
     blank:           Cell<Option<vk::DescriptorImageInfo>>,
@@ -15,12 +14,10 @@ pub(crate) struct Vk11 {
 }
 
 impl Vk11 {
-    pub(crate) fn new(instance: &Instance, device: &Device, render_pass: vk::RenderPass, shadow_pass: vk::RenderPass, sets: Vec<vk::DescriptorSet>) -> Self {
-        let frames = sets.len();
+    pub(crate) fn new(instance: &Instance, device: &Device, render_pass: vk::RenderPass, shadow_pass: vk::RenderPass, frames: usize) -> Self {
         Self {
             render_pass,
             shadow_pass,
-            sets,
             pending: RefCell::new(vec![Vec::new(); frames]),
             bound: Cell::new(false),
             blank: Cell::new(None),
@@ -131,23 +128,23 @@ impl Vk11 {
         unsafe { self.bda.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buffer)) }
     }
 
-    fn fill(&self, device: &Device, white: vk::DescriptorImageInfo) {
+    fn fill(&self, device: &Device, sets: &[vk::DescriptorSet], white: vk::DescriptorImageInfo) {
         let all: Vec<_> = (0..MAX_TEXTURES).map(|id| (id, white)).collect();
-        for &set in &self.sets {
+        for &set in sets {
             Gpu::write_textures(device, set, &all);
         }
         self.blank.set(Some(white));
     }
 
-    pub(crate) fn set_slot(&self, device: &Device, frame: usize, id: u32, info: Option<vk::DescriptorImageInfo>) {
+    pub(crate) fn set_slot(&self, device: &Device, sets: &[vk::DescriptorSet], frame: usize, id: u32, info: Option<vk::DescriptorImageInfo>) {
         let Some(info) = info.or(self.blank.get()) else { return };
         if self.blank.get().is_none() {
-            return self.fill(device, info);
+            return self.fill(device, sets, info);
         }
         let mut pending = self.pending.borrow_mut();
         for (f, queue) in pending.iter_mut().enumerate() {
             if f == frame && !self.bound.get() {
-                Gpu::write_textures(device, self.sets[f], &[(id, info)]);
+                Gpu::write_textures(device, sets[f], &[(id, info)]);
             } else {
                 queue.retain(|(slot, _)| *slot != id);
                 queue.push((id, info));
@@ -155,17 +152,16 @@ impl Vk11 {
         }
     }
 
-    pub(crate) fn begin_frame(&self, device: &Device, frame: usize) {
+    pub(crate) fn begin_frame(&self, device: &Device, sets: &[vk::DescriptorSet], frame: usize) {
         self.bound.set(false);
         let slots = std::mem::take(&mut self.pending.borrow_mut()[frame]);
         if !slots.is_empty() {
-            Gpu::write_textures(device, self.sets[frame], &slots);
+            Gpu::write_textures(device, sets[frame], &slots);
         }
     }
 
-    pub(crate) fn set_for(&self, frame: usize) -> vk::DescriptorSet {
+    pub(crate) fn mark_bound(&self) {
         self.bound.set(true);
-        self.sets[frame]
     }
 
     pub(crate) fn draw_runs(device: &Device, cmd: vk::CommandBuffer, vertices: u32, count: usize, tex: impl Fn(usize) -> u32) {

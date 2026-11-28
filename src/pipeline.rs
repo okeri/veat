@@ -41,11 +41,9 @@ pub struct Desc<'a> {
     pub depth_bias:  bool,
 }
 
-impl Desc<'_> {
-    fn module(device: &Device, spv: &[u8]) -> Result<vk::ShaderModule> {
-        let code: Vec<u32> = spv.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
-        Ok(unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)? })
-    }
+fn module(device: &Device, spv: &[u8]) -> Result<vk::ShaderModule> {
+    let code = ash::util::read_spv(&mut std::io::Cursor::new(spv))?;
+    Ok(unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)? })
 }
 
 pub fn binding(index: u32, stride: u32, rate: vk::VertexInputRate) -> vk::VertexInputBindingDescription {
@@ -67,8 +65,8 @@ pub fn graphics(
     let (vert, frag) = (d.vert.spv, d.frag.spv);
     #[cfg(feature = "vulkan11")]
     let (vert, frag) = if target.render_pass.is_some() { (d.vert.vk11, d.frag.vk11) } else { (vert, frag) };
-    let vert = Desc::module(device, vert)?;
-    let frag = match Desc::module(device, frag) {
+    let vert = module(device, vert)?;
+    let frag = match module(device, frag) {
         Ok(frag) => frag,
         Err(e) => {
             unsafe { device.destroy_shader_module(vert, None) };

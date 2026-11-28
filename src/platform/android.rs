@@ -1,10 +1,11 @@
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
 use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction};
-use raw_window_handle::{AndroidDisplayHandle, HasWindowHandle, RawDisplayHandle};
+use raw_window_handle::{AndroidDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use std::sync::Mutex;
 
 use super::android_wifi::MulticastLock;
-use crate::{App, Event, Scene};
+use crate::renderer::Renderer;
+use crate::{Event, Scene};
 
 static ANDROID_APP: Mutex<Option<AndroidApp>> = Mutex::new(None);
 static SUSPENDED: Mutex<Option<Box<dyn Scene + Send>>> = Mutex::new(None);
@@ -70,10 +71,34 @@ impl Android {
         Ok(data)
     }
 
+    fn restore_surface(
+        renderer: &mut Option<Renderer>,
+        scene: &mut dyn Scene,
+        display: RawDisplayHandle,
+        window: RawWindowHandle,
+        width: u32,
+        height: u32,
+    ) -> crate::Result<()> {
+        if let Some(r) = renderer {
+            match r.resume(display, window, width, height) {
+                Ok(()) => {
+                    r.notify_resize(scene);
+                    return Ok(());
+                }
+                Err(e) => {
+                    log::warn!("surface resume failed: {e}; rebuilding the device");
+                    scene.cleanup(&r.gpu);
+                    *renderer = None;
+                }
+            }
+        }
+        renderer.insert(Renderer::new(display, window, width, height)?).init_scene(scene)
+    }
+
     fn run_loop(mut scene: Box<dyn Scene + Send>) {
         let app = Self::app().expect("run must be called from android_main");
         app.set_window_flags(WindowManagerFlags::FULLSCREEN, WindowManagerFlags::empty());
-        let mut renderer = App::new();
+        let mut renderer: Option<Renderer> = None;
         let mut quit       = false;
         let mut paused     = false;
         let mut last_frame = std::time::Instant::now();
@@ -83,17 +108,23 @@ impl Android {
             let mut init_window  = false;
             let mut term_window  = false;
             let mut resize_flag  = false;
-            let mut scene_events: Vec<Event> = Vec::new();
 
-            let timeout = (renderer.has_surface() && !paused).then_some(std::time::Duration::ZERO);
+            let timeout = (renderer.as_ref().is_some_and(|r| r.has_surface()) && !paused).then_some(std::time::Duration::ZERO);
             app.poll_events(timeout, |event| {
                 if let PollEvent::Main(me) = event {
                     match me {
                         MainEvent::InitWindow { .. }    => init_window = true,
                         MainEvent::TerminateWindow { .. }=> term_window = true,
                         MainEvent::WindowResized { .. } => resize_flag = true,
-                        MainEvent::Pause                => scene_events.push(Event::Pause),
-                        MainEvent::Resume { .. }        => scene_events.push(Event::Resume),
+                        MainEvent::Pause => {
+                            paused = true;
+                            scene.on_event(Event::Pause);
+                        }
+                        MainEvent::Resume { .. } => {
+                            paused = false;
+                            last_frame = std::time::Instant::now();
+                            scene.on_event(Event::Resume);
+                        }
                         MainEvent::Destroy              => quit = true,
                         _ => {}
                     }
@@ -104,38 +135,24 @@ impl Android {
                 if let Some(window) = app.native_window() {
                     let display = RawDisplayHandle::Android(AndroidDisplayHandle::new());
                     let win = window.window_handle().expect("window handle").as_raw();
-                    match renderer.restore_surface(&mut *scene, display, win, window.width() as u32, window.height() as u32) {
+                    match Self::restore_surface(&mut renderer, &mut *scene, display, win, window.width() as u32, window.height() as u32) {
                         Ok(()) => last_frame = std::time::Instant::now(),
                         Err(e) => log::error!("surface init failed: {e}"),
                     }
                 }
             }
 
-            if term_window {
-                renderer.suspend_surface();
+            if term_window && let Some(r) = &mut renderer {
+                r.suspend();
             }
 
             if resize_flag {
-                if let Some(window) = app.native_window() {
-                    let w = window.width() as u32;
-                    let h = window.height() as u32;
-                    match renderer.resize(w, h) {
-                        Ok(()) => renderer.notify_resize(&mut *scene),
+                if let (Some(window), Some(r)) = (app.native_window(), &mut renderer) {
+                    match r.resize(window.width() as u32, window.height() as u32) {
+                        Ok(()) => r.notify_resize(&mut *scene),
                         Err(e) => log::error!("resize failed: {e}"),
                     }
                 }
-            }
-
-            for ev in &scene_events {
-                match ev {
-                    Event::Pause => paused = true,
-                    Event::Resume => {
-                        paused = false;
-                        last_frame = std::time::Instant::now();
-                    }
-                    _ => {}
-                }
-                scene.on_event(*ev);
             }
 
             if let Ok(mut iter) = app.input_events_iter() {
@@ -186,7 +203,10 @@ impl Android {
                                 _ => return InputStatus::Unhandled,
                             }
                             for event in events {
-                                renderer.input(&mut *scene, event);
+                                match &renderer {
+                                    Some(r) => r.input(&mut *scene, event),
+                                    None => scene.on_event(event),
+                                }
                             }
                             InputStatus::Handled
                         }
@@ -210,14 +230,17 @@ impl Android {
                 let now = std::time::Instant::now();
                 let dt = now.duration_since(last_frame).as_secs_f32();
                 last_frame = now;
-                if let Err(e) = renderer.render_frame(&mut *scene, dt) {
+                if let Some(r) = &mut renderer
+                    && let Err(e) = r.render_frame(&mut *scene, dt)
+                {
                     log::error!("render failed: {e}");
                 }
             }
         }
 
-        renderer.cleanup_scene(&mut *scene);
-        renderer.destroy_surface();
+        if let Some(r) = renderer.take() {
+            scene.cleanup(&r.gpu);
+        }
         *SUSPENDED.lock().unwrap() = Some(scene);
     }
 }

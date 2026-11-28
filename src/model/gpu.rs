@@ -21,7 +21,6 @@ struct MeshPC {
     instances: u64,
     joints:    u64,
     material:  u64,
-    lights:    u64,
     masks:     u64,
 }
 
@@ -36,13 +35,17 @@ pub struct GpuModel {
 }
 
 impl GpuModel {
+    const OPAQUE: usize = 0;
+    const BLEND: usize = 1;
+    const SHADOW: usize = 2;
+
     pub(crate) fn pipelines(
         device: &Device,
         cache: vk::PipelineCache,
         target: &pipeline::Target,
         shadow_target: &pipeline::Target,
         layout: vk::PipelineLayout,
-    ) -> Result<[vk::Pipeline; 6]> {
+    ) -> Result<[[vk::Pipeline; 2]; 3]> {
         let bindings = [
             pipeline::binding(0, std::mem::size_of::<Vertex>() as u32, vk::VertexInputRate::VERTEX),
             pipeline::binding(1, std::mem::size_of::<SkinVertex>() as u32, vk::VertexInputRate::VERTEX),
@@ -54,41 +57,28 @@ impl GpuModel {
             pipeline::attr(3, 1, vk::Format::R16G16B16A16_UINT, 0),
             pipeline::attr(4, 1, vk::Format::R32G32B32A32_SFLOAT, 8),
         ];
-        let mut desc = pipeline::Desc {
-            vert: spv!("mesh.vert"),
-            frag: spv!("mesh.frag"),
-            bindings: &bindings[..1],
-            attrs: &attrs[..3],
-            cull: true,
-            depth_test: true,
-            depth_write: true,
-            blend: false,
-            depth_bias: false,
+        let make = |kind: usize, skinned: bool| {
+            let shadow = kind == Self::SHADOW;
+            pipeline::graphics(device, cache, if shadow { shadow_target } else { target }, layout, &pipeline::Desc {
+                vert: if skinned { spv!("mesh_skinned.vert") } else { spv!("mesh.vert") },
+                frag: if shadow { spv!("depth.frag") } else { spv!("mesh.frag") },
+                bindings: &bindings[..if skinned { 2 } else { 1 }],
+                attrs: &attrs[..if skinned { 5 } else { 3 }],
+                cull: !shadow,
+                depth_test: true,
+                depth_write: kind != Self::BLEND,
+                blend: kind == Self::BLEND,
+                depth_bias: shadow,
+            })
         };
-        let static_pipeline = pipeline::graphics(device, cache, target, layout, &desc)?;
-        desc.blend = true;
-        desc.depth_write = false;
-        let static_blend = pipeline::graphics(device, cache, target, layout, &desc)?;
-        desc.vert = spv!("mesh_skinned.vert");
-        desc.bindings = &bindings;
-        desc.attrs = &attrs;
-        let skinned_blend = pipeline::graphics(device, cache, target, layout, &desc)?;
-        desc.blend = false;
-        desc.depth_write = true;
-        let skinned_pipeline = pipeline::graphics(device, cache, target, layout, &desc)?;
-        desc.frag = spv!("depth.frag");
-        desc.cull = false;
-        desc.depth_bias = true;
-        let skinned_shadow = pipeline::graphics(device, cache, shadow_target, layout, &desc)?;
-        desc.vert = spv!("mesh.vert");
-        desc.bindings = &bindings[..1];
-        desc.attrs = &attrs[..3];
-        let static_shadow = pipeline::graphics(device, cache, shadow_target, layout, &desc)?;
-        Ok([static_pipeline, skinned_pipeline, static_blend, skinned_blend, static_shadow, skinned_shadow])
+        let mut pipelines = [[vk::Pipeline::null(); 2]; 3];
+        for (kind, pair) in pipelines.iter_mut().enumerate() {
+            *pair = [make(kind, false)?, make(kind, true)?];
+        }
+        Ok(pipelines)
     }
 
     fn spheres(model: &Model) -> Vec<[f32; 4]> {
-        let margin = if model.skin.is_empty() { 1.0 } else { 1.5 };
         model.meshes.iter().map(|mesh| {
             let points = || mesh.primitives.iter().flat_map(|p| {
                 model.indices[p.first_index as usize..(p.first_index + p.index_count) as usize].iter()
@@ -100,7 +90,7 @@ impl GpuModel {
                 return [0.0, 0.0, 0.0, f32::MAX];
             }
             let c = (lo + hi) * 0.5;
-            let r = points().map(|p| p.distance(c)).fold(0.0, f32::max) * margin;
+            let r = points().map(|p| p.distance(c)).fold(0.0, f32::max);
             [c.x, c.y, c.z, r]
         }).collect()
     }
@@ -206,7 +196,7 @@ impl GpuModel {
             }
             dev.cmd_bind_index_buffer(cmd, self.index, 0, vk::IndexType::UINT32);
         }
-        let mut pc = MeshPC { view_proj, instances: 0, joints: 0, material: 0, lights: lights.map_or(0, |l| l.0), masks: 0 };
+        let mut pc = MeshPC { view_proj, instances: 0, joints: 0, material: 0, masks: 0 };
         if let Some(l) = lights {
             gpu.bind_descriptors(cmd, l.1.offset);
         }
@@ -225,7 +215,7 @@ impl GpuModel {
                 let m = *inst * local;
                 unsafe { p.add(k).write(m) };
                 let mask = match lights {
-                    Some(l) if sphere[3] < f32::MAX => {
+                    Some(l) if !skinned && sphere[3] < f32::MAX => {
                         let scale = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
                         l.1.mask(m.transform_point3(Vec3::new(sphere[0], sphere[1], sphere[2])), sphere[3] * scale)
                     }
@@ -265,14 +255,8 @@ impl GpuModel {
                     if translucent(mat) != blend {
                         continue;
                     }
-                    let pipe = match (shadow, skinned, blend) {
-                        (true, false, _) => gpu.shadow_static,
-                        (true, true, _) => gpu.shadow_skinned,
-                        (false, false, false) => gpu.mesh_static,
-                        (false, true, false) => gpu.mesh_skinned,
-                        (false, false, true) => gpu.mesh_static_blend,
-                        (false, true, true) => gpu.mesh_skinned_blend,
-                    };
+                    let kind = if shadow { Self::SHADOW } else if blend { Self::BLEND } else { Self::OPAQUE };
+                    let pipe = gpu.mesh_pipelines[kind][skinned as usize];
                     if bound != Some(pipe) {
                         unsafe { dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe) };
                         bound = Some(pipe);

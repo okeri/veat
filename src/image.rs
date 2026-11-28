@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use crate::gpu::Result;
+
 #[derive(Clone)]
 pub struct Image {
     pub pixels: Vec<u8>,
@@ -8,15 +10,15 @@ pub struct Image {
 }
 
 impl Image {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self::from_dynamic(image::open(path)?))
     }
 
-    pub fn load(name: &str) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn load(name: &str) -> Result<Self> {
         Self::from_memory(&crate::asset::read(name)?)
     }
 
-    pub fn from_memory(bytes: &[u8]) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn from_memory(bytes: &[u8]) -> Result<Self> {
         Ok(Self::from_dynamic(image::load_from_memory(bytes)?))
     }
 

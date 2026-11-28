@@ -165,8 +165,6 @@ pub struct Gpu {
     pub queue_family:       u32,
     pub queue:              vk::Queue,
     pub command_pool:       vk::CommandPool,
-    pub color_format:       vk::Format,
-    pub depth_format:       vk::Format,
     pub limits:             vk::PhysicalDeviceLimits,
     pub sampler_repeat:     vk::Sampler,
     pub sampler_clamp:      vk::Sampler,
@@ -175,17 +173,12 @@ pub struct Gpu {
     pub shadow_map:         u32,
     pub arena:              Arena,
     pub pipeline_layout:    vk::PipelineLayout,
-    pub(crate) desc_set:    vk::DescriptorSet,
+    sets:                   Vec<vk::DescriptorSet>,
     pub pipeline_cache:     vk::PipelineCache,
     pub(crate) target:      crate::pipeline::Target,
     desc_layout:            vk::DescriptorSetLayout,
     desc_pool:              vk::DescriptorPool,
-    pub(crate) mesh_static: vk::Pipeline,
-    pub(crate) mesh_skinned: vk::Pipeline,
-    pub(crate) mesh_static_blend: vk::Pipeline,
-    pub(crate) mesh_skinned_blend: vk::Pipeline,
-    pub(crate) shadow_static: vk::Pipeline,
-    pub(crate) shadow_skinned: vk::Pipeline,
+    pub(crate) mesh_pipelines: [[vk::Pipeline; 2]; 3],
     sprite_pipeline:        vk::Pipeline,
     textures:               RefCell<Vec<Option<TextureSlot>>>,
     free_ids:               RefCell<Vec<u32>>,
@@ -253,8 +246,6 @@ impl Gpu {
             .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             .size(PUSH_SIZE)];
         let (desc_layout, desc_pool, sets) = tier.descriptors(&device)?;
-        let desc_set = sets[0];
-        let all_sets = sets.clone();
         let pipeline_layout = unsafe {
             device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
@@ -269,7 +260,7 @@ impl Gpu {
             Tier::Vk11 => {
                 let render_pass = crate::vk11::Vk11::render_pass(&device, Some(color_format), depth_format)?;
                 let shadow_pass = crate::vk11::Vk11::render_pass(&device, None, SHADOW_FORMAT)?;
-                Some(crate::vk11::Vk11::new(&instance, &device, render_pass, shadow_pass, sets))
+                Some(crate::vk11::Vk11::new(&instance, &device, render_pass, shadow_pass, sets.len()))
             }
             Tier::Vk13 => None,
         };
@@ -285,15 +276,15 @@ impl Gpu {
             #[cfg(feature = "vulkan11")]
             render_pass: vk11.as_ref().map(|v| v.shadow_pass),
         };
-        let [mesh_static, mesh_skinned, mesh_static_blend, mesh_skinned_blend, shadow_static, shadow_skinned] =
+        let mesh_pipelines =
             crate::model::GpuModel::pipelines(&device, pipeline_cache, &target, &shadow_target, pipeline_layout)?;
         let sprite_pipeline = Sprite::pipeline(&device, pipeline_cache, &target, pipeline_layout)?;
 
         let mut gpu = Self {
             entry, instance, physical_device, device, queue_family, queue, command_pool,
-            color_format, depth_format, limits, sampler_repeat, sampler_clamp, sampler_nearest, sampler_shadow, shadow_map: WHITE_TEXTURE,
-            arena: Arena::default(), pipeline_layout, desc_set, pipeline_cache, target, desc_layout, desc_pool,
-            mesh_static, mesh_skinned, mesh_static_blend, mesh_skinned_blend, shadow_static, shadow_skinned, sprite_pipeline,
+            limits, sampler_repeat, sampler_clamp, sampler_nearest, sampler_shadow, shadow_map: WHITE_TEXTURE,
+            arena: Arena::default(), pipeline_layout, sets, pipeline_cache, target, desc_layout, desc_pool,
+            mesh_pipelines, sprite_pipeline,
             textures: RefCell::new(Vec::new()),
             free_ids: RefCell::new(Vec::new()),
             graveyard: RefCell::new((0..MAX_FRAMES).map(|_| (Vec::new(), Vec::new(), Vec::new())).collect()),
@@ -305,7 +296,7 @@ impl Gpu {
         let arena = Arena::new(&gpu)?;
         gpu.arena = arena;
         let info = [vk::DescriptorBufferInfo { buffer: gpu.arena.buffer, offset: 0, range: crate::light::UBO_SIZE }];
-        let writes: Vec<_> = all_sets.iter().map(|&set| {
+        let writes: Vec<_> = gpu.sets.iter().map(|&set| {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(1)
@@ -321,7 +312,7 @@ impl Gpu {
         )?;
         let map = gpu.texture(gpu.shadow_map).ok_or("shadow map missing")?;
         let info = [vk::DescriptorImageInfo { sampler: gpu.sampler_shadow, image_view: map.view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }];
-        let writes: Vec<_> = all_sets.iter().map(|&set| {
+        let writes: Vec<_> = gpu.sets.iter().map(|&set| {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(2)
@@ -343,9 +334,10 @@ impl Gpu {
     pub(crate) fn descriptor_set(&self) -> vk::DescriptorSet {
         #[cfg(feature = "vulkan11")]
         if let Some(vk11) = &self.vk11 {
-            return vk11.set_for(self.frame.get());
+            vk11.mark_bound();
+            return self.sets[self.frame.get()];
         }
-        self.desc_set
+        self.sets[0]
     }
 
     pub fn address(&self, buffer: vk::Buffer) -> u64 {
@@ -380,7 +372,7 @@ impl Gpu {
         self.arena.begin(frame);
         #[cfg(feature = "vulkan11")]
         if let Some(vk11) = &self.vk11 {
-            vk11.begin_frame(&self.device, frame);
+            vk11.begin_frame(&self.device, &self.sets, frame);
         }
     }
 
@@ -415,10 +407,10 @@ impl Gpu {
         }];
         #[cfg(feature = "vulkan11")]
         if let Some(vk11) = &self.vk11 {
-            vk11.set_slot(&self.device, self.frame.get(), id, Some(info[0]));
+            vk11.set_slot(&self.device, &self.sets, self.frame.get(), id, Some(info[0]));
             return Ok(id);
         }
-        Self::write_textures(&self.device, self.desc_set, &[(id, info[0])]);
+        Self::write_textures(&self.device, self.sets[0], &[(id, info[0])]);
         Ok(id)
     }
 
@@ -480,7 +472,7 @@ impl Gpu {
         if let Some((_, owner)) = self.textures.borrow_mut().get_mut(id as usize).and_then(Option::take) {
             #[cfg(feature = "vulkan11")]
             if let Some(vk11) = &self.vk11 {
-                vk11.set_slot(&self.device, self.frame.get(), id, None);
+                vk11.set_slot(&self.device, &self.sets, self.frame.get(), id, None);
             }
             let mut graveyard = self.graveyard.borrow_mut();
             let slot = &mut graveyard[self.frame.get()];
@@ -606,17 +598,7 @@ impl Gpu {
     }
 
     fn cache_path() -> Option<std::path::PathBuf> {
-        #[cfg(feature = "android")]
-        {
-            crate::platform::android::Android::data_path().map(|p| p.join("pipeline.cache"))
-        }
-        #[cfg(not(feature = "android"))]
-        {
-            std::env::var_os("XDG_CACHE_HOME")
-                .map(std::path::PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
-                .map(|p| p.join("veat/pipeline.cache"))
-        }
+        crate::platform::cache_dir().map(|p| p.join("pipeline.cache"))
     }
 
     fn load_pipeline_cache(device: &Device, props: &vk::PhysicalDeviceProperties) -> Result<vk::PipelineCache> {
@@ -659,12 +641,9 @@ impl Drop for Gpu {
             }
             self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             self.device.destroy_pipeline(self.sprite_pipeline, None);
-            self.device.destroy_pipeline(self.mesh_skinned_blend, None);
-            self.device.destroy_pipeline(self.mesh_static_blend, None);
-            self.device.destroy_pipeline(self.mesh_skinned, None);
-            self.device.destroy_pipeline(self.mesh_static, None);
-            self.device.destroy_pipeline(self.shadow_static, None);
-            self.device.destroy_pipeline(self.shadow_skinned, None);
+            for &pipeline in self.mesh_pipelines.as_flattened() {
+                self.device.destroy_pipeline(pipeline, None);
+            }
             self.device.destroy_pipeline_layout(self.pipeline_layout, None);
             #[cfg(feature = "vulkan11")]
             if let Some(vk11) = &self.vk11 {

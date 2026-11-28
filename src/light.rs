@@ -1,9 +1,22 @@
 use glam::{Mat4, Vec3};
 
-use crate::gpu::{Gpu, bytes};
+use crate::gpu::Gpu;
 
 pub const MAX_LIGHTS: usize = 16;
-pub(crate) const UBO_SIZE: u64 = 96 + (MAX_LIGHTS * std::mem::size_of::<SpotLight>()) as u64;
+pub(crate) const UBO_SIZE: u64 = std::mem::size_of::<Block>() as u64;
+const _: () = assert!(UBO_SIZE == 96 + 64 * MAX_LIGHTS as u64);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Block {
+    ambient:          [f32; 3],
+    count:            u32,
+    shadow_view_proj: Mat4,
+    caster:           u32,
+    shadow_map:       u32,
+    _pad:             [u32; 2],
+    lights:           [SpotLight; MAX_LIGHTS],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -52,18 +65,21 @@ impl Lights {
 
     fn build(gpu: &Gpu, ambient: Vec3, lights: &[SpotLight], shadow_view_proj: Mat4, caster: u32) -> Self {
         let lights = &lights[..lights.len().min(MAX_LIGHTS)];
-        let mut data = Vec::with_capacity(UBO_SIZE as usize);
-        data.extend_from_slice(bytes(&[ambient.to_array()]));
-        data.extend_from_slice(bytes(&[lights.len() as u32]));
-        data.extend_from_slice(bytes(&[shadow_view_proj]));
-        data.extend_from_slice(bytes(&[caster, gpu.shadow_map, 0, 0]));
-        data.extend_from_slice(bytes(lights));
-        data.resize(UBO_SIZE as usize, 0);
+        let mut block = Block {
+            ambient: ambient.to_array(),
+            count: lights.len() as u32,
+            shadow_view_proj,
+            caster,
+            shadow_map: gpu.shadow_map,
+            _pad: [0; 2],
+            lights: [SpotLight::default(); MAX_LIGHTS],
+        };
+        block.lights[..lights.len()].copy_from_slice(lights);
         let mut cull = LightCull { count: lights.len() as u32, ..Default::default() };
         for (r, l) in cull.reach.iter_mut().zip(lights) {
             *r = [l.position[0], l.position[1], l.position[2], l.radius];
         }
-        match gpu.arena.push(&data) {
+        match gpu.arena.push(&[block]) {
             Some(o) => {
                 cull.offset = o as u32;
                 Self(gpu.arena.address(o), cull)

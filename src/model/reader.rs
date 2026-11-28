@@ -2,14 +2,15 @@ use glam::{Mat4, Quat, Vec3};
 use gltf::animation::util::ReadOutputs;
 use gltf::animation::Interpolation as GltfInterp;
 
+use crate::gpu::Result;
 use crate::image::Image;
 use super::types::*;
 
-pub fn load(name: &str) -> Result<Model, Box<dyn std::error::Error>> {
+pub fn load(name: &str) -> Result<Model> {
     load_slice(&crate::asset::read(name)?)
 }
 
-pub fn load_slice(data: &[u8]) -> Result<Model, Box<dyn std::error::Error>> {
+pub fn load_slice(data: &[u8]) -> Result<Model> {
     let (doc, buffers, images) = gltf::import_slice(data)?;
     Model::from_gltf(&doc, &buffers, &images)
 }
@@ -19,7 +20,7 @@ impl Model {
         doc: &gltf::Document,
         buffers: &[gltf::buffer::Data],
         images: &[gltf::image::Data],
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<Self> {
         let textures: Vec<Image> = images.iter().map(Image::from_gltf).collect();
 
         let materials: Vec<Material> = doc
@@ -31,7 +32,7 @@ impl Model {
                     .map(|info| info.texture().source().index());
                 Material {
                     params: MaterialParams { base_color_factor },
-                emissive: mat.emissive_factor(),
+                    emissive: mat.emissive_factor(),
                     base_color_texture,
                 }
             })
@@ -126,6 +127,7 @@ impl Model {
                     ),
                 };
                 Node {
+                    name:        node.name().unwrap_or_default().to_string(),
                     children:    node.children().map(|c| c.index()).collect(),
                     mesh:        node.mesh().map(|m| m.index()),
                     skin:        node.skin().map(|s| s.index()),

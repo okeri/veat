@@ -35,6 +35,7 @@ pub struct Mesh {
 }
 
 pub struct Node {
+    pub name:        String,
     pub children:    Vec<usize>,
     pub mesh:        Option<usize>,
     pub skin:        Option<usize>,

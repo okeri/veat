@@ -13,18 +13,27 @@ pub fn multicast(enable: bool) {
     let _ = enable;
 }
 
+#[cfg(not(feature = "android"))]
+fn user_dir(var: &str, fallback: &str) -> Option<std::path::PathBuf> {
+    let program = std::env::current_exe().ok()?.file_stem()?.to_string_lossy().into_owned();
+    std::env::var_os(var)
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(fallback)))
+        .map(|p| p.join(program))
+}
+
+pub(crate) fn cache_dir() -> Option<std::path::PathBuf> {
+    #[cfg(feature = "android")]
+    return android::Android::data_path();
+    #[cfg(not(feature = "android"))]
+    user_dir("XDG_CACHE_HOME", ".cache")
+}
+
 pub fn data_dir() -> Option<std::path::PathBuf> {
     #[cfg(feature = "android")]
-    let dir = android::Android::data_path();
+    let dir = android::Android::data_path()?;
     #[cfg(not(feature = "android"))]
-    let dir = {
-        let program = std::env::current_exe().ok()?.file_stem()?.to_string_lossy().into_owned();
-        std::env::var_os("XDG_DATA_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")))
-            .map(|p| p.join(program))
-    };
-    let dir = dir?;
+    let dir = user_dir("XDG_DATA_HOME", ".local/share")?;
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
 }

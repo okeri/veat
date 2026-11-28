@@ -2,7 +2,9 @@ use ash::{Entry, Instance, vk};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use crate::gpu::{Bundle, Gpu, MAX_FRAMES, Result, SHADOW_SIZE, Tex, Tier, aspect};
-use crate::{Frame, Scene, text::TextRenderer};
+use crate::{Event, Frame, Scene, text::TextRenderer};
+
+const MAX_FRAME_TIME: f32 = 0.1;
 
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 const CLEAR: [vk::ClearValue; 2] = [
@@ -104,8 +106,20 @@ impl Renderer {
         Ok(r)
     }
 
-    pub fn extent(&self) -> vk::Extent2D {
-        self.extent
+    pub fn init_scene(&self, scene: &mut dyn Scene) -> Result<()> {
+        scene.init(&self.gpu)?;
+        self.gpu.save_pipeline_cache();
+        self.notify_resize(scene);
+        Ok(())
+    }
+
+    pub fn notify_resize(&self, scene: &mut dyn Scene) {
+        scene.on_resize(self.extent.width, self.extent.height);
+    }
+
+    pub fn input(&self, scene: &mut dyn Scene, event: Event) {
+        let vp = scene.canvas().resolve(self.extent);
+        scene.on_event(event.map_position(|x, y| vp.to_canvas(x, y)));
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
@@ -136,7 +150,7 @@ impl Renderer {
             Err(e) => return Err(e.into()),
         };
         self.gpu.begin_frame(f);
-        scene.update(dt, &self.gpu, &mut self.text);
+        scene.update(dt.min(MAX_FRAME_TIME), &self.gpu, &mut self.text);
 
         let cmd = self.command_buffers[f];
         let submitted = unsafe { self.gpu.device.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()) }
