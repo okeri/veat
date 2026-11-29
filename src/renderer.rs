@@ -2,7 +2,7 @@ use ash::{Entry, vk};
 use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 use crate::device::{DEPTH_FORMAT, MAX_FRAME_TIME, Target};
-use crate::gpu::{Bundle, Gpu, MAX_FRAMES, Result, SHADOW_SIZE, Tier};
+use crate::gpu::{Bundle, Gpu, MAX_FRAMES, Result, Tier};
 use crate::{Event, Scene, text::TextRenderer};
 
 pub struct Renderer {
@@ -26,8 +26,6 @@ pub struct Renderer {
     window:           RawWindowHandle,
     #[cfg(feature = "vulkan11")]
     framebuffers:     Vec<vk::Framebuffer>,
-    #[cfg(feature = "vulkan11")]
-    shadow_framebuffer: vk::Framebuffer,
     pub text:         TextRenderer,
     pub gpu:          Gpu,
 }
@@ -77,25 +75,14 @@ impl Renderer {
             fallback: (width, height), display, window,
             #[cfg(feature = "vulkan11")]
             framebuffers: Vec::new(),
-            #[cfg(feature = "vulkan11")]
-            shadow_framebuffer: vk::Framebuffer::null(),
             text, gpu,
         };
-        #[cfg(feature = "vulkan11")]
-        if let Some(vk11) = &r.gpu.vk11 {
-            let map = r.gpu.texture(r.gpu.shadow_map).ok_or("shadow map missing")?;
-            let extent = vk::Extent2D { width: SHADOW_SIZE, height: SHADOW_SIZE };
-            r.shadow_framebuffer = crate::vk11::Vk11::framebuffer(&r.gpu.device, vk11.shadow_pass, &[map.view], extent)?;
-        }
         r.create_swapchain()?;
         Ok(r)
     }
 
     pub fn init_scene(&self, scene: &mut dyn Scene) -> Result<()> {
-        scene.init(&self.gpu)?;
-        self.gpu.save_pipeline_cache();
-        self.notify_resize(scene);
-        Ok(())
+        crate::device::init_scene(&self.gpu, scene, self.extent)
     }
 
     pub fn notify_resize(&self, scene: &mut dyn Scene) {
@@ -261,22 +248,6 @@ impl Renderer {
     fn record(&mut self, cmd: vk::CommandBuffer, idx: usize, scene: &mut dyn Scene) -> Result<()> {
         use vk::ImageLayout as L;
         unsafe { self.gpu.device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())? };
-        self.text.prepare(&self.gpu, cmd);
-        if scene.shadows()
-            && let Some(map) = self.gpu.texture(self.gpu.shadow_map)
-        {
-            let extent = vk::Extent2D { width: SHADOW_SIZE, height: SHADOW_SIZE };
-            let target = Target {
-                extent,
-                color: None,
-                depth: map,
-                depth_layout: L::SHADER_READ_ONLY_OPTIMAL,
-                sampled: true,
-                #[cfg(feature = "vulkan11")]
-                vk11: self.gpu.vk11.as_ref().map(|v| (v.shadow_pass, self.shadow_framebuffer)),
-            };
-            crate::device::pass(&self.gpu, cmd, crate::Canvas::Native.resolve(extent), &target, |gpu, frame| scene.render_shadows(gpu, frame));
-        }
         let target = Target {
             extent: self.extent,
             color: Some((self.images[idx], self.views[idx])),
@@ -287,10 +258,7 @@ impl Renderer {
             vk11: self.gpu.vk11.as_ref().map(|v| (v.render_pass, self.framebuffers[idx])),
         };
         self.depth_ready = true;
-        crate::device::pass(&self.gpu, cmd, scene.canvas().resolve(self.extent), &target, |gpu, frame| {
-            scene.render(gpu, frame);
-            self.text.draw(gpu, frame);
-        });
+        crate::device::record_scene(&self.gpu, &mut self.text, cmd, scene, &target);
         unsafe { self.gpu.device.end_command_buffer(cmd)? };
         Ok(())
     }
@@ -424,8 +392,6 @@ impl Drop for Renderer {
                 self.gpu.device.destroy_fence(f, None);
             }
             self.destroy_swapchain();
-            #[cfg(feature = "vulkan11")]
-            self.gpu.device.destroy_framebuffer(self.shadow_framebuffer, None);
             self.text.destroy(&self.gpu);
             self.surface_loader.destroy_surface(self.surface, None);
         }

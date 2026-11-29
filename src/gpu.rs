@@ -315,6 +315,11 @@ impl Gpu {
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED, gpu.sampler_nearest,
         )?;
         let map = gpu.texture(gpu.shadow_map).ok_or("shadow map missing")?;
+        #[cfg(feature = "vulkan11")]
+        if let Some(vk11) = &mut gpu.vk11 {
+            let extent = vk::Extent2D { width: SHADOW_SIZE, height: SHADOW_SIZE };
+            vk11.shadow_framebuffer = crate::vk11::Vk11::framebuffer(&gpu.device, vk11.shadow_pass, &[map.view], extent)?;
+        }
         let info = [vk::DescriptorImageInfo { sampler: gpu.sampler_shadow, image_view: map.view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }];
         let writes: Vec<_> = gpu.sets.iter().map(|&set| {
             vk::WriteDescriptorSet::default()

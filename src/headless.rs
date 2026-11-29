@@ -1,8 +1,8 @@
 use ash::{Entry, vk};
 
-use crate::gpu::{Bundle, Gpu, MAX_FRAMES, Result, SHADOW_SIZE};
+use crate::gpu::{Bundle, Gpu, MAX_FRAMES, Result};
 use crate::device::{self, DEPTH_FORMAT, MAX_FRAME_TIME, Target};
-use crate::{Event, Scene, text::TextRenderer};
+use crate::{Scene, text::TextRenderer};
 
 pub const FORMAT: vk::Format = vk::Format::B8G8R8A8_SRGB;
 
@@ -16,8 +16,6 @@ pub struct Headless {
     frame:           usize,
     #[cfg(feature = "vulkan11")]
     framebuffer:     vk::Framebuffer,
-    #[cfg(feature = "vulkan11")]
-    shadow_framebuffer: vk::Framebuffer,
     pub text:        TextRenderer,
     pub gpu:         Gpu,
 }
@@ -47,17 +45,9 @@ impl Headless {
             frame: 0,
             #[cfg(feature = "vulkan11")]
             framebuffer: vk::Framebuffer::null(),
-            #[cfg(feature = "vulkan11")]
-            shadow_framebuffer: vk::Framebuffer::null(),
             text,
             gpu,
         };
-        #[cfg(feature = "vulkan11")]
-        if let Some(vk11) = &h.gpu.vk11 {
-            let map = h.gpu.texture(h.gpu.shadow_map).ok_or("shadow map missing")?;
-            let extent = vk::Extent2D { width: SHADOW_SIZE, height: SHADOW_SIZE };
-            h.shadow_framebuffer = crate::vk11::Vk11::framebuffer(&h.gpu.device, vk11.shadow_pass, &[map.view], extent)?;
-        }
         h.create_targets(width, height)?;
         Ok(h)
     }
@@ -71,26 +61,7 @@ impl Headless {
     }
 
     pub fn init_scene(&self, scene: &mut dyn Scene) -> Result<()> {
-        scene.init(&self.gpu)?;
-        self.gpu.save_pipeline_cache();
-        scene.on_resize(self.extent.width, self.extent.height);
-        Ok(())
-    }
-
-    pub fn input(&self, scene: &mut dyn Scene, event: Event) {
-        let vp = scene.canvas().resolve(self.extent);
-        scene.on_event(event.map_position(|x, y| vp.to_canvas(x, y)));
-    }
-
-    pub fn resize(&mut self, scene: &mut dyn Scene, width: u32, height: u32) -> Result<()> {
-        if width == 0 || height == 0 || (width == self.extent.width && height == self.extent.height) {
-            return Ok(());
-        }
-        unsafe { self.gpu.device.device_wait_idle()? };
-        self.destroy_targets();
-        self.create_targets(width, height)?;
-        scene.on_resize(width, height);
-        Ok(())
+        device::init_scene(&self.gpu, scene, self.extent)
     }
 
     pub fn frame(&mut self, scene: &mut dyn Scene, dt: f32) -> Result<&[u8]> {
@@ -114,22 +85,6 @@ impl Headless {
         use vk::ImageLayout as L;
         let dev = &self.gpu.device;
         unsafe { dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default())? };
-        self.text.prepare(&self.gpu, cmd);
-        if scene.shadows()
-            && let Some(map) = self.gpu.texture(self.gpu.shadow_map)
-        {
-            let extent = vk::Extent2D { width: SHADOW_SIZE, height: SHADOW_SIZE };
-            let target = Target {
-                extent,
-                color: None,
-                depth: map,
-                depth_layout: L::SHADER_READ_ONLY_OPTIMAL,
-                sampled: true,
-                #[cfg(feature = "vulkan11")]
-                vk11: self.gpu.vk11.as_ref().map(|v| (v.shadow_pass, self.shadow_framebuffer)),
-            };
-            device::pass(&self.gpu, cmd, crate::Canvas::Native.resolve(extent), &target, |gpu, frame| scene.render_shadows(gpu, frame));
-        }
         let color = self.color.images[0];
         let target = Target {
             extent: self.extent,
@@ -141,11 +96,7 @@ impl Headless {
             vk11: self.gpu.vk11.as_ref().map(|v| (v.render_pass, self.framebuffer)),
         };
         self.depth_ready = true;
-        let text = &self.text;
-        device::pass(&self.gpu, cmd, scene.canvas().resolve(self.extent), &target, |gpu, frame| {
-            scene.render(gpu, frame);
-            text.draw(gpu, frame);
-        });
+        device::record_scene(&self.gpu, &mut self.text, cmd, scene, &target);
         let region = vk::BufferImageCopy::default()
             .image_subresource(crate::gpu::layers(0))
             .image_extent(vk::Extent3D { width: self.extent.width, height: self.extent.height, depth: 1 });
@@ -205,8 +156,6 @@ impl Drop for Headless {
         unsafe {
             let _ = self.gpu.device.device_wait_idle();
             self.destroy_targets();
-            #[cfg(feature = "vulkan11")]
-            self.gpu.device.destroy_framebuffer(self.shadow_framebuffer, None);
             self.text.destroy(&self.gpu);
         }
     }

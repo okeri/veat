@@ -7,6 +7,7 @@ use crate::gpu::{Gpu, MAX_TEXTURES, Result};
 pub(crate) struct Vk11 {
     pub render_pass: vk::RenderPass,
     pub shadow_pass: vk::RenderPass,
+    pub shadow_framebuffer: vk::Framebuffer,
     pending:         RefCell<Vec<Vec<(u32, vk::DescriptorImageInfo)>>>,
     bound:           Cell<bool>,
     blank:           Cell<Option<vk::DescriptorImageInfo>>,
@@ -18,6 +19,7 @@ impl Vk11 {
         Self {
             render_pass,
             shadow_pass,
+            shadow_framebuffer: vk::Framebuffer::null(),
             pending: RefCell::new(vec![Vec::new(); frames]),
             bound: Cell::new(false),
             blank: Cell::new(None),
@@ -25,14 +27,13 @@ impl Vk11 {
         }
     }
 
-    pub(crate) fn suitable(instance: &Instance, device: vk::PhysicalDevice, present: bool) -> bool {
+    pub(crate) fn suitable(instance: &Instance, device: vk::PhysicalDevice) -> bool {
         let props = unsafe { instance.get_physical_device_properties(device) };
         if props.api_version < vk::API_VERSION_1_1 {
             return false;
         }
         let Ok(exts) = (unsafe { instance.enumerate_device_extension_properties(device) }) else { return false };
-        let has = |name: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
-        if (present && !has(ash::khr::swapchain::NAME)) || !has(ash::khr::buffer_device_address::NAME) {
+        if !exts.iter().any(|e| e.extension_name_as_c_str() == Ok(ash::khr::buffer_device_address::NAME)) {
             return false;
         }
         let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR::default();
@@ -65,7 +66,7 @@ impl Vk11 {
         let color_ref = [vk::AttachmentReference { attachment: 0, layout: L::COLOR_ATTACHMENT_OPTIMAL }];
         let tests = S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
         let depth_rw = A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
-        let (attachments, color_refs, dependencies): (Vec<_>, &[_], Vec<_>) = match color {
+        let (attachments, color_refs, mut dependencies): (Vec<_>, &[_], Vec<_>) = match color {
             Some((color, color_final)) => (
                 vec![
                     attachment(color, vk::AttachmentStoreOp::STORE, color_final),
@@ -78,18 +79,7 @@ impl Vk11 {
                     .src_stage_mask(S::COLOR_ATTACHMENT_OUTPUT | tests)
                     .dst_stage_mask(S::COLOR_ATTACHMENT_OUTPUT | tests)
                     .src_access_mask(A::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                    .dst_access_mask(A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE)]
-                .into_iter()
-                .chain((color_final == L::TRANSFER_SRC_OPTIMAL).then(|| {
-                    vk::SubpassDependency::default()
-                        .src_subpass(0)
-                        .dst_subpass(vk::SUBPASS_EXTERNAL)
-                        .src_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
-                        .dst_stage_mask(S::TRANSFER)
-                        .src_access_mask(A::COLOR_ATTACHMENT_WRITE)
-                        .dst_access_mask(A::TRANSFER_READ)
-                }))
-                .collect(),
+                    .dst_access_mask(A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE)],
             ),
             None => (
                 vec![attachment(depth, vk::AttachmentStoreOp::STORE, L::SHADER_READ_ONLY_OPTIMAL)],
@@ -112,6 +102,17 @@ impl Vk11 {
                 ],
             ),
         };
+        if matches!(color, Some((_, L::TRANSFER_SRC_OPTIMAL))) {
+            dependencies.push(
+                vk::SubpassDependency::default()
+                    .src_subpass(0)
+                    .dst_subpass(vk::SUBPASS_EXTERNAL)
+                    .src_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_stage_mask(S::TRANSFER)
+                    .src_access_mask(A::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(A::TRANSFER_READ),
+            );
+        }
         let subpass = [vk::SubpassDescription::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .color_attachments(color_refs)
@@ -187,6 +188,7 @@ impl Vk11 {
 
     pub(crate) fn destroy(&self, device: &Device) {
         unsafe {
+            device.destroy_framebuffer(self.shadow_framebuffer, None);
             device.destroy_render_pass(self.render_pass, None);
             device.destroy_render_pass(self.shadow_pass, None);
         }

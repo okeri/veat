@@ -11,6 +11,11 @@ macro_rules! spv {
     };
 }
 
+#[cfg(not(any(feature = "desktop", feature = "android", feature = "headless")))]
+compile_error!("veat needs one of the `desktop`, `android` or `headless` features");
+#[cfg(all(feature = "audio", feature = "audio-pull"))]
+compile_error!("the `audio` and `audio-pull` features are mutually exclusive");
+
 pub mod asset;
 #[cfg(any(feature = "audio", feature = "audio-pull"))]
 pub mod audio;

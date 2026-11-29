@@ -1,7 +1,8 @@
 use ash::{Entry, Instance, vk};
 
-use crate::Frame;
-use crate::gpu::{Gpu, Result, Tex, Tier, aspect};
+use crate::gpu::{Gpu, Result, SHADOW_SIZE, Tex, Tier, aspect};
+use crate::text::TextRenderer;
+use crate::{Frame, Scene};
 
 pub(crate) const MAX_FRAME_TIME: f32 = 0.1;
 
@@ -21,7 +22,37 @@ pub(crate) struct Target {
     pub(crate) vk11:         Option<(vk::RenderPass, vk::Framebuffer)>,
 }
 
-pub(crate) fn pass(gpu: &Gpu, cmd: vk::CommandBuffer, viewport: crate::Viewport, target: &Target, render: impl FnOnce(&Gpu, Frame)) {
+pub(crate) fn init_scene(gpu: &Gpu, scene: &mut dyn Scene, extent: vk::Extent2D) -> Result<()> {
+    scene.init(gpu)?;
+    gpu.save_pipeline_cache();
+    scene.on_resize(extent.width, extent.height);
+    Ok(())
+}
+
+pub(crate) fn record_scene(gpu: &Gpu, text: &mut TextRenderer, cmd: vk::CommandBuffer, scene: &mut dyn Scene, target: &Target) {
+    text.prepare(gpu, cmd);
+    if scene.shadows()
+        && let Some(map) = gpu.texture(gpu.shadow_map)
+    {
+        let extent = vk::Extent2D { width: SHADOW_SIZE, height: SHADOW_SIZE };
+        let shadow = Target {
+            extent,
+            color: None,
+            depth: map,
+            depth_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+            sampled: true,
+            #[cfg(feature = "vulkan11")]
+            vk11: gpu.vk11.as_ref().map(|v| (v.shadow_pass, v.shadow_framebuffer)),
+        };
+        pass(gpu, cmd, crate::Canvas::Native.resolve(extent), &shadow, |gpu, frame| scene.render_shadows(gpu, frame));
+    }
+    pass(gpu, cmd, scene.canvas().resolve(target.extent), target, |gpu, frame| {
+        scene.render(gpu, frame);
+        text.draw(gpu, frame);
+    });
+}
+
+fn pass(gpu: &Gpu, cmd: vk::CommandBuffer, viewport: crate::Viewport, target: &Target, render: impl FnOnce(&Gpu, Frame)) {
     use vk::ImageLayout as L;
     let dev = &gpu.device;
     let frame = Frame { cmd, extent: target.extent, viewport };
@@ -166,7 +197,7 @@ pub(crate) fn pick_physical_device(
             Tier::Vk13
         } else {
             #[cfg(feature = "vulkan11")]
-            if crate::vk11::Vk11::suitable(instance, device, surface.is_some()) {
+            if crate::vk11::Vk11::suitable(instance, device) {
                 Tier::Vk11
             } else {
                 continue;
