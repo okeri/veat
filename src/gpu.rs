@@ -65,7 +65,7 @@ pub(crate) enum Tier {
 }
 
 impl Tier {
-    pub(crate) fn create_device(self, instance: &Instance, physical_device: vk::PhysicalDevice, family: u32) -> Result<Device> {
+    pub(crate) fn create_device(self, instance: &Instance, physical_device: vk::PhysicalDevice, family: u32, present: bool) -> Result<Device> {
         let priority = [1.0f32];
         let queue_info = [vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&priority)];
         let mut features = vk::PhysicalDeviceFeatures2::default().features(vk::PhysicalDeviceFeatures {
@@ -79,6 +79,7 @@ impl Tier {
         match self {
             Tier::Vk13 => {
                 let extensions = [ash::khr::swapchain::NAME.as_ptr()];
+                let extensions = if present { &extensions[..] } else { &[] };
                 let mut f12 = vk::PhysicalDeviceVulkan12Features {
                     descriptor_indexing: vk::TRUE,
                     shader_sampled_image_array_non_uniform_indexing: vk::TRUE,
@@ -92,13 +93,14 @@ impl Tier {
                     synchronization2: vk::TRUE,
                     ..Default::default()
                 };
-                create(info.enabled_extension_names(&extensions).push_next(&mut f12).push_next(&mut f13))
+                create(info.enabled_extension_names(extensions).push_next(&mut f12).push_next(&mut f13))
             }
             #[cfg(feature = "vulkan11")]
             Tier::Vk11 => {
-                let extensions = [ash::khr::swapchain::NAME.as_ptr(), ash::khr::buffer_device_address::NAME.as_ptr()];
+                let extensions = [ash::khr::buffer_device_address::NAME.as_ptr(), ash::khr::swapchain::NAME.as_ptr()];
+                let extensions = if present { &extensions[..] } else { &extensions[..1] };
                 let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR { buffer_device_address: vk::TRUE, ..Default::default() };
-                create(info.enabled_extension_names(&extensions).push_next(&mut bda))
+                create(info.enabled_extension_names(extensions).push_next(&mut bda))
             }
         }
     }
@@ -176,6 +178,7 @@ pub struct Gpu {
     sets:                   Vec<vk::DescriptorSet>,
     pub pipeline_cache:     vk::PipelineCache,
     pub(crate) target:      crate::pipeline::Target,
+    pub(crate) color_final: vk::ImageLayout,
     desc_layout:            vk::DescriptorSetLayout,
     desc_pool:              vk::DescriptorPool,
     pub(crate) mesh_pipelines: [[vk::Pipeline; 2]; 3],
@@ -198,6 +201,7 @@ impl Gpu {
         device: Device,
         queue_family: u32,
         color_format: vk::Format,
+        color_final: vk::ImageLayout,
         depth_format: vk::Format,
         tier: Tier,
     ) -> Result<Self> {
@@ -258,7 +262,7 @@ impl Gpu {
         #[cfg(feature = "vulkan11")]
         let vk11 = match tier {
             Tier::Vk11 => {
-                let render_pass = crate::vk11::Vk11::render_pass(&device, Some(color_format), depth_format)?;
+                let render_pass = crate::vk11::Vk11::render_pass(&device, Some((color_format, color_final)), depth_format)?;
                 let shadow_pass = crate::vk11::Vk11::render_pass(&device, None, SHADOW_FORMAT)?;
                 Some(crate::vk11::Vk11::new(&instance, &device, render_pass, shadow_pass, sets.len()))
             }
@@ -283,7 +287,7 @@ impl Gpu {
         let mut gpu = Self {
             entry, instance, physical_device, device, queue_family, queue, command_pool,
             limits, sampler_repeat, sampler_clamp, sampler_nearest, sampler_shadow, shadow_map: WHITE_TEXTURE,
-            arena: Arena::default(), pipeline_layout, sets, pipeline_cache, target, desc_layout, desc_pool,
+            arena: Arena::default(), pipeline_layout, sets, pipeline_cache, target, color_final, desc_layout, desc_pool,
             mesh_pipelines, sprite_pipeline,
             textures: RefCell::new(Vec::new()),
             free_ids: RefCell::new(Vec::new()),

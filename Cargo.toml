@@ -6,18 +6,20 @@ license = "MIT"
 
 [features]
 default    = ["desktop"]
-desktop    = ["dep:winit"]
-android    = ["dep:android-activity", "dep:ndk", "dep:jni"]
+desktop    = ["dep:winit", "dep:ash-window", "dep:raw-window-handle"]
+android    = ["dep:android-activity", "dep:ndk", "dep:jni", "dep:ash-window", "dep:raw-window-handle"]
 validation = []
-audio      = ["dep:kira", "dep:cpal"]
+audio      = ["dep:kira", "kira/cpal", "dep:cpal"]
 vulkan11   = []
+headless   = []
+audio-pull = ["dep:kira"]
 
 [dependencies]
 log               = "0.4"
 ash               = "0.38"
 image             = { version = "0.25", default-features = false, features = ["png"] }
-ash-window        = "0.13"
-raw-window-handle = "0.6.2"
+ash-window        = { version = "0.13", optional = true }
+raw-window-handle = { version = "0.6.2", optional = true }
 glam              = "0.34"
 gltf              = { version = "1.4.1", features = ["KHR_lights_punctual", "extras"] }
 glyph_brush       = "0.7.12"
@@ -25,7 +27,7 @@ winit             = { version = "0.30.13", optional = true }
 android-activity  = { version = "0.6.1",  features = ["native-activity"], optional = true }
 ndk               = { version = "0.9", default-features = false, features = ["rwh_06"], optional = true }
 jni               = { version = "0.21.1", optional = true }
-kira              = { version = "0.12.6", default-features = false, features = ["cpal", "ogg", "vorbis", "wav", "pcm"], optional = true }
+kira              = { version = "0.12.6", default-features = false, features = ["ogg", "vorbis", "wav", "pcm"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cpal              = { version = "0.18.2", default-features = false, features = ["pipewire"], optional = true }

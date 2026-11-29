@@ -25,14 +25,14 @@ impl Vk11 {
         }
     }
 
-    pub(crate) fn suitable(instance: &Instance, device: vk::PhysicalDevice) -> bool {
+    pub(crate) fn suitable(instance: &Instance, device: vk::PhysicalDevice, present: bool) -> bool {
         let props = unsafe { instance.get_physical_device_properties(device) };
         if props.api_version < vk::API_VERSION_1_1 {
             return false;
         }
         let Ok(exts) = (unsafe { instance.enumerate_device_extension_properties(device) }) else { return false };
         let has = |name: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
-        if !has(ash::khr::swapchain::NAME) || !has(ash::khr::buffer_device_address::NAME) {
+        if (present && !has(ash::khr::swapchain::NAME)) || !has(ash::khr::buffer_device_address::NAME) {
             return false;
         }
         let mut bda = vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR::default();
@@ -48,7 +48,7 @@ impl Vk11 {
             && limits.max_descriptor_set_sampled_images >= MAX_TEXTURES
     }
 
-    pub(crate) fn render_pass(device: &Device, color: Option<vk::Format>, depth: vk::Format) -> Result<vk::RenderPass> {
+    pub(crate) fn render_pass(device: &Device, color: Option<(vk::Format, vk::ImageLayout)>, depth: vk::Format) -> Result<vk::RenderPass> {
         use vk::{AccessFlags as A, ImageLayout as L, PipelineStageFlags as S};
         let attachment = |format, store, final_layout| {
             vk::AttachmentDescription::default()
@@ -66,9 +66,9 @@ impl Vk11 {
         let tests = S::EARLY_FRAGMENT_TESTS | S::LATE_FRAGMENT_TESTS;
         let depth_rw = A::DEPTH_STENCIL_ATTACHMENT_READ | A::DEPTH_STENCIL_ATTACHMENT_WRITE;
         let (attachments, color_refs, dependencies): (Vec<_>, &[_], Vec<_>) = match color {
-            Some(color) => (
+            Some((color, color_final)) => (
                 vec![
-                    attachment(color, vk::AttachmentStoreOp::STORE, L::PRESENT_SRC_KHR),
+                    attachment(color, vk::AttachmentStoreOp::STORE, color_final),
                     attachment(depth, vk::AttachmentStoreOp::DONT_CARE, L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
                 ],
                 &color_ref,
@@ -78,7 +78,18 @@ impl Vk11 {
                     .src_stage_mask(S::COLOR_ATTACHMENT_OUTPUT | tests)
                     .dst_stage_mask(S::COLOR_ATTACHMENT_OUTPUT | tests)
                     .src_access_mask(A::DEPTH_STENCIL_ATTACHMENT_WRITE)
-                    .dst_access_mask(A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE)],
+                    .dst_access_mask(A::COLOR_ATTACHMENT_WRITE | A::DEPTH_STENCIL_ATTACHMENT_WRITE)]
+                .into_iter()
+                .chain((color_final == L::TRANSFER_SRC_OPTIMAL).then(|| {
+                    vk::SubpassDependency::default()
+                        .src_subpass(0)
+                        .dst_subpass(vk::SUBPASS_EXTERNAL)
+                        .src_stage_mask(S::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_stage_mask(S::TRANSFER)
+                        .src_access_mask(A::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(A::TRANSFER_READ)
+                }))
+                .collect(),
             ),
             None => (
                 vec![attachment(depth, vk::AttachmentStoreOp::STORE, L::SHADER_READ_ONLY_OPTIMAL)],

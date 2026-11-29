@@ -13,9 +13,18 @@ pub fn multicast(enable: bool) {
     let _ = enable;
 }
 
+static PROGRAM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn set_program(name: &str) {
+    let _ = PROGRAM.set(name.to_string());
+}
+
 #[cfg(not(feature = "android"))]
 fn user_dir(var: &str, fallback: &str) -> Option<std::path::PathBuf> {
-    let program = std::env::current_exe().ok()?.file_stem()?.to_string_lossy().into_owned();
+    let program = match PROGRAM.get() {
+        Some(name) => name.clone(),
+        None => std::env::current_exe().ok()?.file_stem()?.to_string_lossy().into_owned(),
+    };
     std::env::var_os(var)
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(fallback)))

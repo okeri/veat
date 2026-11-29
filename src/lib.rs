@@ -12,7 +12,7 @@ macro_rules! spv {
 }
 
 pub mod asset;
-#[cfg(feature = "audio")]
+#[cfg(any(feature = "audio", feature = "audio-pull"))]
 pub mod audio;
 pub mod effect;
 pub mod gpu;
@@ -26,14 +26,20 @@ pub mod text;
 mod platform;
 #[cfg(feature = "vulkan11")]
 mod vk11;
+mod device;
+#[cfg(any(feature = "desktop", feature = "android"))]
 mod renderer;
+#[cfg(feature = "headless")]
+pub mod headless;
 
 use glam::{Mat4, Vec2, Vec3, Vec4};
 
 pub use effect::{Effect, EffectDesc};
+#[cfg(feature = "headless")]
+pub use headless::Headless;
 pub use gpu::{Arena, Bundle, Gpu, Result, Tex, Uploader, WHITE_TEXTURE};
 
-pub use platform::{data_dir, multicast};
+pub use platform::{data_dir, multicast, set_program};
 pub use light::{Lights, SpotLight};
 pub use pipeline::Shader;
 pub use sprite::Sprite;
