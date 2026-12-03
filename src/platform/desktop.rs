@@ -33,6 +33,8 @@ impl crate::Key {
             K::Space => crate::Key::Space,
             K::Enter | K::NumpadEnter => crate::Key::Enter,
             K::ShiftLeft | K::ShiftRight => crate::Key::Shift,
+            K::ControlLeft | K::ControlRight => crate::Key::Ctrl,
+            K::Backspace => crate::Key::Backspace,
             _ => return None,
         })
     }
@@ -43,6 +45,7 @@ struct Runner<S: Scene> {
     renderer:      Option<Renderer>,
     scene:         S,
     mouse_pressed: bool,
+    ctrl:          bool,
     cursor_pos:    (f32, f32),
     last_frame:    Instant,
     configured:    bool,
@@ -137,13 +140,22 @@ impl<S: Scene + Send + 'static> ApplicationHandler for Runner<S> {
                 self.scene.on_event(Event::Back);
             }
             WindowEvent::KeyboardInput {
-                event: winit::event::KeyEvent { physical_key, state, repeat: false, .. },
+                event: winit::event::KeyEvent { physical_key, state, repeat, text, .. },
                 ..
             } => {
-                if let Some(key) = crate::Key::from_physical(physical_key) {
-                    self.scene.on_event(Event::Key(key, state == ElementState::Pressed));
+                let pressed = state == ElementState::Pressed;
+                if let Some(key) = crate::Key::from_physical(physical_key)
+                    && (!repeat || key == crate::Key::Backspace)
+                {
+                    self.scene.on_event(Event::Key(key, pressed));
+                }
+                if pressed && !self.ctrl {
+                    for c in text.iter().flat_map(|t| t.chars()).filter(|c| !c.is_control()) {
+                        self.scene.on_event(Event::Char(c));
+                    }
                 }
             }
+            WindowEvent::ModifiersChanged(modifiers) => self.ctrl = modifiers.state().control_key(),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.mouse_pressed = state == ElementState::Pressed;
                 let (x, y) = self.cursor_pos;
@@ -162,6 +174,8 @@ impl<S: Scene + Send + 'static> ApplicationHandler for Runner<S> {
                 if self.mouse_pressed {
                     self.input(Event::Move(self.cursor_pos.0, self.cursor_pos.1));
                     self.input(Event::PointerMove(0, self.cursor_pos.0, self.cursor_pos.1));
+                } else {
+                    self.input(Event::Hover(self.cursor_pos.0, self.cursor_pos.1));
                 }
             }
             _ => {}
@@ -177,6 +191,7 @@ pub fn run<S: Scene + Send + 'static>(scene: S) {
             renderer: None,
             scene,
             mouse_pressed: false,
+            ctrl: false,
             cursor_pos: (0.0, 0.0),
             last_frame: Instant::now(),
             configured: false,

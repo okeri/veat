@@ -461,6 +461,14 @@ impl Gpu {
         self.register_texture(res.images[0], self.sampler_clamp, Some(res))
     }
 
+    pub fn update_texture(&self, id: u32, pixels: &[u8]) -> Result<()> {
+        let tex = self.texture(id).ok_or("no such texture")?;
+        unsafe { self.device.queue_wait_idle(self.queue)? };
+        let mut up = Uploader::default();
+        up.image(pixels, tex)?;
+        up.flush(self)
+    }
+
     pub fn blank_texture(&self, width: u32, height: u32, format: vk::Format, usage: vk::ImageUsageFlags, sampler: vk::Sampler) -> Result<u32> {
         let res = Bundle::texture(self, width, height, format, usage, false, |tex| {
             self.one_shot(|cmd| {

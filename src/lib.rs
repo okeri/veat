@@ -58,11 +58,13 @@ pub enum Event {
     TouchDown(f32, f32),
     TouchUp(f32, f32),
     Move(f32, f32),
+    Hover(f32, f32),
     PointerDown(u32, f32, f32),
     PointerMove(u32, f32, f32),
     PointerUp(u32, f32, f32),
     Scroll(f32),
     Key(Key, bool),
+    Char(char),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -75,6 +77,8 @@ pub enum Key {
     Space,
     Enter,
     Shift,
+    Ctrl,
+    Backspace,
 }
 
 impl Event {
@@ -83,6 +87,7 @@ impl Event {
             Event::TouchDown(x, y) => { let (x, y) = f(x, y); Event::TouchDown(x, y) }
             Event::TouchUp(x, y)   => { let (x, y) = f(x, y); Event::TouchUp(x, y) }
             Event::Move(x, y)      => { let (x, y) = f(x, y); Event::Move(x, y) }
+            Event::Hover(x, y)     => { let (x, y) = f(x, y); Event::Hover(x, y) }
             Event::PointerDown(id, x, y) => { let (x, y) = f(x, y); Event::PointerDown(id, x, y) }
             Event::PointerMove(id, x, y) => { let (x, y) = f(x, y); Event::PointerMove(id, x, y) }
             Event::PointerUp(id, x, y)   => { let (x, y) = f(x, y); Event::PointerUp(id, x, y) }
