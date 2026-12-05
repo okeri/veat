@@ -2,7 +2,7 @@ use glam::{Mat4, Vec3};
 
 use crate::gpu::Gpu;
 
-pub const MAX_LIGHTS: usize = 16;
+pub const MAX_LIGHTS: usize = 32;
 pub(crate) const UBO_SIZE: u64 = std::mem::size_of::<Block>() as u64;
 const _: () = assert!(UBO_SIZE == 96 + 64 * MAX_LIGHTS as u64);
 

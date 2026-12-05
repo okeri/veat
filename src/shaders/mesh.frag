@@ -17,7 +17,7 @@ layout(set = 0, binding = 1, std140) uniform LightBlock {
     uint      shadow_map;
     uint      _pad3;
     uint      _pad4;
-    SpotLight l[16];
+    SpotLight l[32];
 } lights;
 
 layout(set = 0, binding = 2) uniform sampler2DShadow shadow_cmp;
@@ -65,7 +65,7 @@ void main() {
     vec3 N    = normalize(fragNormal);
 
     vec3 lighting = lights.ambient;
-    uint left = fragLights & ((1u << lights.count) - 1u);
+    uint left = lights.count >= 32u ? fragLights : fragLights & ((1u << lights.count) - 1u);
     while (left != 0u) {
         uint i = uint(findLSB(left));
         left &= left - 1u;
